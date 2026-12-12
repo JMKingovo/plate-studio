@@ -8,7 +8,9 @@ use eframe::egui::{
 use tokio::runtime::Handle;
 
 use crate::api;
-use crate::generator::PlateGenerator;
+use crate::generator::{PlateGenerator, COLOR_OPTIONS};
+use crate::plate_number;
+use crate::saved::{SavedPlate, SavedStore};
 use crate::state::{AppState, PlateRecord};
 
 // 视觉：沥青灰底 + 深蓝强调，避开常见 AI 紫/奶油陶土风
@@ -22,25 +24,39 @@ const LINE: Color32 = Color32::from_rgb(214, 220, 230);
 const OK: Color32 = Color32::from_rgb(36, 140, 96);
 const BAD: Color32 = Color32::from_rgb(180, 64, 58);
 
-const COLOR_OPTIONS: &[(&str, &str)] = &[
-    ("blue", "蓝牌"),
-    ("yellow", "黄牌"),
-    ("green_car", "新能源"),
-    ("green_truck", "新能源卡"),
-    ("white", "警车"),
-    ("white_army", "军车"),
-    ("black", "港澳"),
-    ("black_shi", "使领馆"),
-];
+/// 生成线程 → 界面线程：批量生成时逐张回报进度，最后回传整批结果。
+enum GenMsg {
+    Progress { done: usize, total: usize },
+    Done(anyhow::Result<Vec<PlateRecord>>),
+}
 
 pub struct PlateStudioApp {
     state: AppState,
     rt: Handle,
     generator: Arc<PlateGenerator>,
+    saved: SavedStore,
+    /// 当前选中的收藏颜色页
+    saved_color: String,
+    show_saved_panel: bool,
+    /// 界面正在展示的那张（可能是收藏项，与 latest 解耦）
+    display: Option<PlateRecord>,
+    /// 异步生成的完成回传，避免合成图片时卡住界面
+    generate_tx: std::sync::mpsc::Sender<GenMsg>,
+    generate_rx: std::sync::mpsc::Receiver<GenMsg>,
+    generating: bool,
+    /// 批量生成进度 (已完成, 总数)
+    batch_progress: Option<(usize, usize)>,
+    egui_ctx: egui::Context,
     preview_texture: Option<TextureHandle>,
     preview_path: Option<String>,
+    /// 无牌车头预览（仅界面，不写历史/API）
+    no_plate: bool,
+    no_plate_texture: Option<TextureHandle>,
     last_seq: u64,
+    last_saved_poll: std::time::Instant,
     status_msg: String,
+    /// 最近一次生成失败的提示（成功后清除）
+    last_error: Option<String>,
     plate_fullscreen: bool,
 }
 
@@ -143,6 +159,68 @@ fn color_label(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// 批量校验指定号码；返回带序号的可读错误，空列表表示全部通过。
+fn validate_plate_batch(plates: &[String], color: &str) -> Vec<String> {
+    plates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, plate)| {
+            plate_number::validate_plate_for_color(plate, color)
+                .err()
+                .map(|e| format!("第 {} 个「{}」：{}", i + 1, plate, e))
+        })
+        .collect()
+}
+
+/// 颜色页签的色点
+fn color_swatch(key: &str) -> Color32 {
+    match key {
+        "blue" => Color32::from_rgb(30, 80, 162),
+        "yellow" => Color32::from_rgb(206, 165, 20),
+        "green_car" => Color32::from_rgb(52, 150, 92),
+        "green_truck" => Color32::from_rgb(36, 116, 76),
+        "white" => Color32::from_rgb(146, 156, 172),
+        "white_army" => Color32::from_rgb(104, 112, 128),
+        "black" => Color32::from_rgb(42, 48, 60),
+        _ => Color32::from_rgb(20, 24, 30),
+    }
+}
+
+fn tab_text(label: &str, count: usize, swatch: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "● ",
+        0.0,
+        egui::TextFormat {
+            color: swatch,
+            font_id: FontId::proportional(10.0),
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("{label} {count}"),
+        0.0,
+        egui::TextFormat {
+            color: INK,
+            font_id: FontId::proportional(13.5),
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// 小号方形按钮（+ / ✓ / ×），单独收紧内边距
+fn tiny_button(ui: &mut egui::Ui, text: &str, size: Vec2, color: Color32) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
+        ui.add_sized(
+            size,
+            egui::Button::new(RichText::new(text).size(12.5).color(color)),
+        )
+    })
+    .inner
+}
+
 fn primary_button(ui: &mut egui::Ui, text: &str, height: f32) -> egui::Response {
     let w = ui.available_width();
     let size = Vec2::new(w, height);
@@ -166,7 +244,7 @@ fn primary_button(ui: &mut egui::Ui, text: &str, height: f32) -> egui::Response 
 
 fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let response = ui.add_sized(
-        Vec2::new(ui.available_width(), 34.0),
+        Vec2::new(ui.available_width(), 32.0),
         egui::Button::new(RichText::new(text).color(ACCENT)).frame(true),
     );
     if response.hovered() {
@@ -183,26 +261,88 @@ fn panel_frame() -> Frame {
         .corner_radius(CornerRadius::same(0))
 }
 
+/// 收藏右栏用更窄的内边距，让车牌号贴着面板边缘
+fn saved_panel_frame() -> Frame {
+    Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .inner_margin(Margin::symmetric(8, 10))
+        .corner_radius(CornerRadius::same(0))
+}
+
 impl PlateStudioApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         state: AppState,
         rt: Handle,
         generator: Arc<PlateGenerator>,
+        data_dir: std::path::PathBuf,
     ) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
+        let (generate_tx, generate_rx) = std::sync::mpsc::channel();
+
+        // 车头底图启动时预渲染成纹理，切换「无牌」无需等待
+        let no_plate_texture = generator.generate_no_plate().map(|img| {
+            let size = [img.width() as usize, img.height() as usize];
+            let color_image = egui::ColorImage::from_rgb(size, img.as_raw());
+            cc.egui_ctx.load_texture(
+                "scene_no_plate",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
 
         Self {
             state,
             rt,
             generator,
+            saved: SavedStore::load(&data_dir),
+            saved_color: "blue".into(),
+            show_saved_panel: true,
+            display: None,
+            generate_tx,
+            generate_rx,
+            generating: false,
+            batch_progress: None,
+            egui_ctx: cc.egui_ctx.clone(),
             preview_texture: None,
             preview_path: None,
+            no_plate: false,
+            no_plate_texture,
             last_seq: 0,
+            last_saved_poll: std::time::Instant::now(),
             status_msg: "准备就绪".into(),
+            last_error: None,
             plate_fullscreen: false,
         }
+    }
+
+    /// 当前预览纹理：无牌模式显示纯车头底图
+    fn active_texture(&self) -> Option<&TextureHandle> {
+        if self.no_plate {
+            self.no_plate_texture.as_ref()
+        } else {
+            self.preview_texture.as_ref()
+        }
+    }
+
+    fn set_no_plate(&mut self, enabled: bool) {
+        if self.no_plate == enabled {
+            return;
+        }
+        if enabled && self.no_plate_texture.is_none() {
+            return;
+        }
+        self.no_plate = enabled;
+        self.status_msg = if enabled {
+            "无牌预览".into()
+        } else {
+            self.display
+                .as_ref()
+                .map(|r| r.plate.clone())
+                .unwrap_or_else(|| "准备就绪".into())
+        };
     }
 
     fn sync_from_state(&mut self, ctx: &egui::Context) {
@@ -225,6 +365,9 @@ impl PlateStudioApp {
         if seq != self.last_seq {
             self.last_seq = seq;
             if let Some(record) = latest {
+                // 有新生成时回到「有牌」，避免无牌预览挡住最新结果
+                self.no_plate = false;
+                self.display = Some(record.clone());
                 self.status_msg = record.plate.clone();
                 self.update_preview(ctx, &record);
             }
@@ -246,15 +389,7 @@ impl PlateStudioApp {
     }
 
     fn current_plate(&self) -> Option<String> {
-        self.rt.block_on(async {
-            self.state
-                .inner
-                .read()
-                .await
-                .latest
-                .as_ref()
-                .map(|r| r.plate.clone())
-        })
+        self.display.as_ref().map(|r| r.plate.clone())
     }
 
     fn copy_to_clipboard(&mut self, ctx: &egui::Context, text: &str) {
@@ -274,6 +409,78 @@ impl PlateStudioApp {
             return;
         }
         self.copy_to_clipboard(ctx, plate);
+    }
+
+    /// 只切换界面展示，不写入"最近"、不推 WebSocket、不动 latest
+    fn show_record(&mut self, ctx: &egui::Context, record: &PlateRecord) {
+        self.no_plate = false;
+        self.status_msg = record.plate.clone();
+        self.update_preview(ctx, record);
+        self.display = Some(record.clone());
+    }
+
+    fn toggle_saved(&mut self, plate: &str, color: &str, image_path: Option<&str>) {
+        if self.saved.contains(plate, color) {
+            match self.saved.remove(plate, color) {
+                Ok(_) => self.status_msg = format!("已取消收藏 {plate}"),
+                Err(e) => self.status_msg = format!("取消收藏失败：{e}"),
+            }
+        } else {
+            match self.saved.add(plate, color, image_path) {
+                Ok(true) => {
+                    self.status_msg = format!("已收藏 {plate} · {}", color_label(color));
+                    self.saved_color = color.to_string();
+                    self.show_saved_panel = true;
+                }
+                Ok(false) => self.status_msg = format!("{plate} 已在收藏中"),
+                Err(e) => self.status_msg = format!("收藏失败：{e}"),
+            }
+        }
+    }
+
+    /// 收藏的图片被清理后，按 plate+color 重新出图（合成是确定性的）
+    fn render_saved_image(&self, plate: &str, color: &str) -> anyhow::Result<std::path::PathBuf> {
+        let img = self.generator.generate(plate, color)?;
+        let port = self
+            .rt
+            .block_on(async { self.state.inner.read().await.api_port });
+        let path = api::output_image_path(&self.state.output_dir, plate, port);
+        self.generator.save_image(&img, &path)?;
+        Ok(path)
+    }
+
+    fn show_saved(&mut self, ctx: &egui::Context, entry: &SavedPlate) {
+        let cached = entry
+            .image_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .map(str::to_string);
+        let image_path = match cached {
+            Some(p) => p,
+            None => match self.render_saved_image(&entry.plate, &entry.color) {
+                Ok(p) => {
+                    let p = p.display().to_string();
+                    if let Err(e) = self.saved.set_image_path(&entry.plate, &entry.color, &p) {
+                        tracing::warn!("回写收藏图片路径失败: {e}");
+                    }
+                    p
+                }
+                Err(e) => {
+                    self.status_msg = format!("收藏图重新生成失败：{e}");
+                    return;
+                }
+            },
+        };
+
+        let record = PlateRecord {
+            plate: entry.plate.clone(),
+            color: entry.color.clone(),
+            image_path,
+            image_base64: None,
+            created_at: entry.saved_at,
+            source: "saved".into(),
+        };
+        self.show_record(ctx, &record);
     }
 
     fn update_preview(&mut self, ctx: &egui::Context, record: &PlateRecord) {
@@ -306,6 +513,9 @@ impl PlateStudioApp {
     }
 
     fn on_generate(&mut self) {
+        if self.generating {
+            return;
+        }
         let (random, custom, color) = self.rt.block_on(async {
             let data = self.state.inner.read().await;
             (
@@ -315,18 +525,83 @@ impl PlateStudioApp {
             )
         });
 
-        let result = self.rt.block_on(api::generate_from_gui(
-            &self.state,
-            self.generator.clone(),
-            if random { None } else { Some(custom) },
-            Some(color),
-            random,
-        ));
+        self.last_error = None;
 
-        match result {
-            Ok(record) => self.status_msg = record.plate,
-            Err(e) => self.status_msg = format!("生成失败：{e}"),
-        }
+        let jobs: Vec<Option<String>> = if random {
+            vec![None]
+        } else {
+            let plates = plate_number::parse_plate_list(&custom);
+            if plates.is_empty() {
+                self.last_error = Some("请先输入车牌号，或切换到「随机」".into());
+                self.status_msg = "车牌号为空".into();
+                return;
+            }
+            if plates.len() > api::MAX_BATCH {
+                self.last_error = Some(format!(
+                    "单次最多生成 {} 个，当前 {} 个",
+                    api::MAX_BATCH,
+                    plates.len()
+                ));
+                self.status_msg = "数量超限".into();
+                return;
+            }
+            let errors = validate_plate_batch(&plates, &color);
+            if !errors.is_empty() {
+                let mut msg = errors[0].clone();
+                if errors.len() > 1 {
+                    msg.push_str(&format!("\n另有 {} 个不合法", errors.len() - 1));
+                }
+                self.last_error = Some(msg);
+                self.status_msg = "车牌不合法".into();
+                return;
+            }
+            plates.into_iter().map(Some).collect()
+        };
+
+        let total = jobs.len();
+        // 合成 + 存盘放到后台；批量时逐张回报进度
+        self.generating = true;
+        self.batch_progress = if total > 1 { Some((0, total)) } else { None };
+        self.status_msg = if total > 1 {
+            format!("生成中… 0/{total}")
+        } else {
+            "生成中…".into()
+        };
+
+        let state = self.state.clone();
+        let generator = self.generator.clone();
+        let tx = self.generate_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let mut records = Vec::with_capacity(total);
+            for (i, plate) in jobs.into_iter().enumerate() {
+                let result = api::generate_from_gui(
+                    &state,
+                    generator.clone(),
+                    plate,
+                    Some(color.clone()),
+                    random,
+                )
+                .await;
+                match result {
+                    Ok(record) => {
+                        records.push(record);
+                        if total > 1 {
+                            let _ = tx.send(GenMsg::Progress { done: i + 1, total });
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(GenMsg::Done(Err(e)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(GenMsg::Done(Ok(records)));
+            // 立即唤醒界面，不用等 200ms 的轮询
+            ctx.request_repaint();
+        });
     }
 }
 
@@ -335,7 +610,47 @@ impl eframe::App for PlateStudioApp {
         self.sync_from_state(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
-        if ctx.input(|i| i.key_pressed(Key::F11)) && self.preview_texture.is_some() {
+        while let Ok(msg) = self.generate_rx.try_recv() {
+            match msg {
+                GenMsg::Progress { done, total } => {
+                    self.batch_progress = Some((done, total));
+                    if total > 1 {
+                        self.status_msg = format!("生成中… {done}/{total}");
+                    }
+                }
+                GenMsg::Done(result) => {
+                    self.generating = false;
+                    self.batch_progress = None;
+                    match result {
+                        Ok(records) => {
+                            self.last_error = None;
+                            self.no_plate = false;
+                            self.status_msg = match records.as_slice() {
+                                [] => "生成完成".into(),
+                                [one] => one.plate.clone(),
+                                many => format!(
+                                    "已生成 {} 张 · 最后 {}",
+                                    many.len(),
+                                    many.last().map(|r| r.plate.as_str()).unwrap_or("")
+                                ),
+                            };
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("生成失败：{e}"));
+                            self.status_msg = "生成失败".into();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 多开时其他实例可能刚改过收藏库，低频轮询即可
+        if self.last_saved_poll.elapsed() >= std::time::Duration::from_millis(800) {
+            self.last_saved_poll = std::time::Instant::now();
+            self.saved.reload_if_changed();
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::F11)) && self.active_texture().is_some() {
             let next = !self.plate_fullscreen;
             self.set_fullscreen(next);
         }
@@ -347,16 +662,14 @@ impl eframe::App for PlateStudioApp {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::from_rgb(14, 18, 24)))
                 .show(ctx, |ui| {
-                    let plate_text = self.rt.block_on(async {
-                        self.state
-                            .inner
-                            .read()
-                            .await
-                            .latest
+                    let plate_text = if self.no_plate {
+                        "无牌".to_string()
+                    } else {
+                        self.display
                             .as_ref()
                             .map(|r| r.plate.clone())
                             .unwrap_or_default()
-                    });
+                    };
 
                     let full = ui.available_rect_before_wrap();
                     // 顶栏按钮（不参与居中）
@@ -376,31 +689,42 @@ impl eframe::App for PlateStudioApp {
                             if exit.double_clicked() {
                                 self.set_fullscreen(false);
                             }
-                            let plate_resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&plate_text)
-                                            .size(36.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .sense(egui::Sense::click()),
+                            let plate_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&plate_text)
+                                        .size(36.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
                                 )
-                                .on_hover_text("点击复制车牌号");
-                            if plate_resp.clicked() {
-                                self.copy_plate(ui.ctx(), &plate_text);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("复制").color(Color32::WHITE),
+                                .sense(if self.no_plate {
+                                    egui::Sense::hover()
+                                } else {
+                                    egui::Sense::click()
+                                }),
+                            );
+                            if self.no_plate {
+                                ui.label(
+                                    RichText::new("无牌预览")
+                                        .size(13.0)
+                                        .color(Color32::from_gray(150)),
+                                );
+                            } else {
+                                let plate_resp = plate_resp.on_hover_text("点击复制车牌号");
+                                if plate_resp.clicked() {
+                                    self.copy_plate(ui.ctx(), &plate_text);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("复制").color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(40, 48, 60)),
                                     )
-                                    .fill(Color32::from_rgb(40, 48, 60)),
-                                )
-                                .on_hover_text("复制车牌号")
-                                .clicked()
-                            {
-                                self.copy_plate(ui.ctx(), &plate_text);
+                                    .on_hover_text("复制车牌号")
+                                    .clicked()
+                                {
+                                    self.copy_plate(ui.ctx(), &plate_text);
+                                }
                             }
                             ui.label(
                                 RichText::new("Esc 退出")
@@ -411,7 +735,7 @@ impl eframe::App for PlateStudioApp {
                     });
 
                     // 图片在剩余区域正中
-                    if let Some(tex) = &self.preview_texture {
+                    if let Some(tex) = self.active_texture() {
                         let top_bar = 56.0_f32;
                         let area = egui::Rect::from_min_max(
                             egui::pos2(full.min.x, full.min.y + top_bar),
@@ -507,7 +831,7 @@ impl eframe::App for PlateStudioApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(self.preview_texture.is_some(), |ui| {
+                        ui.add_enabled_ui(self.active_texture().is_some(), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -520,17 +844,35 @@ impl eframe::App for PlateStudioApp {
                                 self.set_fullscreen(true);
                             }
                         });
+                        let saved_label = if self.show_saved_panel {
+                            "隐藏收藏"
+                        } else {
+                            "收藏"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(saved_label).size(13.5).color(ACCENT),
+                                )
+                                .fill(Color32::from_rgb(236, 242, 248)),
+                            )
+                            .clicked()
+                        {
+                            self.show_saved_panel = !self.show_saved_panel;
+                        }
                     });
                 });
             });
 
         // 左侧控制
         egui::SidePanel::left("controls")
-            .exact_width(268.0)
+            .exact_width(240.0)
             .frame(panel_frame())
             .show(ctx, |ui| {
+                // 左栏整体收紧：行距 8 -> 6
+                ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(RichText::new("生成").size(13.0).color(MUTED));
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 let mut use_random = self
                     .rt
@@ -559,22 +901,93 @@ impl eframe::App for PlateStudioApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                let mut batch_count = 1usize;
+                ui.add_space(8.0);
                 if !use_random {
-                    ui.label(RichText::new("车牌号").size(12.5).color(MUTED));
+                    let initial_count = plate_number::parse_plate_list(&custom).len();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("车牌号（每行一个）")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("{initial_count} 个"))
+                                        .size(11.5)
+                                        .color(if initial_count > api::MAX_BATCH {
+                                            BAD
+                                        } else {
+                                            MUTED
+                                        }),
+                                )
+                                .on_hover_text(format!(
+                                    "支持换行、逗号、空格分隔；单次最多 {} 个；相同号码自动去重",
+                                    api::MAX_BATCH
+                                ));
+                            },
+                        );
+                    });
                     ui.add(
-                        egui::TextEdit::singleline(&mut custom)
+                        egui::TextEdit::multiline(&mut custom)
                             .desired_width(ui.available_width())
-                            .hint_text("如 粤C12345")
+                            .desired_rows(3)
+                            .hint_text("每行一个，如：\n粤C12345\n粤B67890")
                             .text_color(INK)
-                            .font(FontId::new(16.0, egui::FontFamily::Proportional))
+                            .font(FontId::new(15.0, egui::FontFamily::Proportional))
                             .frame(true)
-                            .margin(Margin::symmetric(10, 8)),
+                            .margin(Margin::symmetric(10, 8))
+                            .char_limit(2000),
                     );
-                    ui.add_space(8.0);
+
+                    // 输入后按当前文本重新解析，计数与校验都不落后一帧
+                    let plates = plate_number::parse_plate_list(&custom);
+                    batch_count = plates.len();
+                    if plates.len() > api::MAX_BATCH {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "单次最多 {} 个，当前 {} 个",
+                                    api::MAX_BATCH,
+                                    plates.len()
+                                ))
+                                .size(11.5)
+                                .color(BAD),
+                            )
+                            .wrap(),
+                        );
+                    } else if !plates.is_empty() {
+                        let errors = validate_plate_batch(&plates, &color);
+                        if let Some(first) = errors.first() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(first).size(11.5).color(BAD))
+                                    .wrap(),
+                            );
+                            if errors.len() > 1 {
+                                ui.label(
+                                    RichText::new(format!("另有 {} 个不合法", errors.len() - 1))
+                                        .size(11.0)
+                                        .color(BAD),
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
                 }
 
-                ui.label(RichText::new("颜色").size(12.5).color(MUTED));
+                ui.label(
+                    RichText::new(if batch_count > 1 {
+                        "颜色（应用到全部）"
+                    } else {
+                        "颜色"
+                    })
+                    .size(12.5)
+                    .color(MUTED),
+                );
                 egui::ComboBox::from_id_salt("color")
                     .width(ui.available_width())
                     .selected_text(color_label(&color))
@@ -591,31 +1004,73 @@ impl eframe::App for PlateStudioApp {
                     d.selected_color = color;
                 });
 
-                ui.add_space(18.0);
-                if primary_button(ui, "生成车牌", 42.0).clicked() {
+                ui.add_space(14.0);
+                let gen_label = if self.generating {
+                    match self.batch_progress {
+                        Some((done, total)) if total > 1 => {
+                            format!("生成中… {done}/{total}")
+                        }
+                        _ => "生成中…".into(),
+                    }
+                } else if !use_random && batch_count > 1 {
+                    format!("批量生成 {batch_count} 张")
+                } else {
+                    "生成车牌".into()
+                };
+                if primary_button(ui, &gen_label, 40.0).clicked() {
                     self.on_generate();
                 }
+                if let Some(err) = &self.last_error {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(253, 243, 242))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(232, 198, 194)))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .corner_radius(CornerRadius::same(6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err.as_str()).size(11.5).color(BAD),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.add_enabled_ui(self.preview_texture.is_some(), |ui| {
                     if ghost_button(ui, "全屏查看").clicked() {
                         self.set_fullscreen(true);
                     }
                 });
                 ui.add_space(6.0);
-                ui.add_enabled_ui(self.current_plate().is_some(), |ui| {
+                ui.add_enabled_ui(!self.no_plate && self.current_plate().is_some(), |ui| {
                     if ghost_button(ui, "复制车牌号").clicked() {
                         if let Some(p) = self.current_plate() {
                             self.copy_plate(ctx, &p);
                         }
                     }
                 });
-
-                ui.add_space(24.0);
-                ui.separator();
-                ui.add_space(12.0);
-                ui.label(RichText::new("最近").size(13.0).color(MUTED));
                 ui.add_space(6.0);
+                let display = self.display.clone();
+                let display_saved = display
+                    .as_ref()
+                    .is_some_and(|r| self.saved.contains(&r.plate, &r.color));
+                ui.add_enabled_ui(!self.no_plate && display.is_some(), |ui| {
+                    if ghost_button(ui, if display_saved { "取消收藏" } else { "收藏当前" })
+                        .clicked()
+                    {
+                        if let Some(r) = &display {
+                            self.toggle_saved(&r.plate, &r.color, Some(&r.image_path));
+                        }
+                    }
+                });
+
+                ui.add_space(18.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(RichText::new("最近").size(13.0).color(MUTED));
+                ui.add_space(4.0);
 
                 let history = self.rt.block_on(async {
                     self.state
@@ -634,22 +1089,168 @@ impl eframe::App for PlateStudioApp {
                         ui.label(RichText::new("还没有记录").size(13.0).color(MUTED));
                     }
                     for r in &history {
-                        let selected = self.preview_path.as_deref() == Some(r.image_path.as_str());
-                        let label = format!("{}  ·  {}", r.plate, color_label(&r.color));
-                        let response = ui
-                            .selectable_label(
-                                selected,
-                                RichText::new(label)
+                        let selected = self
+                            .display
+                            .as_ref()
+                            .is_some_and(|d| d.plate == r.plate && d.color == r.color);
+                        let saved = self.saved.contains(&r.plate, &r.color);
+                        ui.horizontal(|ui| {
+                            let response = ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(format!(
+                                        "{}  ·  {}",
+                                        r.plate,
+                                        color_label(&r.color)
+                                    ))
                                     .size(13.5)
                                     .color(if selected { ACCENT } else { INK }),
-                            )
-                            .on_hover_text("单击预览 · 双击复制车牌号");
-                        if response.clicked() {
-                            self.status_msg = r.plate.clone();
-                            self.update_preview(ctx, r);
-                        }
-                        if response.double_clicked() {
-                            self.copy_plate(ctx, &r.plate);
+                                )
+                                .on_hover_text("单击预览 · 双击复制车牌号");
+                            if response.clicked() {
+                                self.show_record(ctx, r);
+                            }
+                            if response.double_clicked() {
+                                self.copy_plate(ctx, &r.plate);
+                            }
+                            let btn = ui
+                                .with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        tiny_button(
+                                            ui,
+                                            if saved { "✓" } else { "+" },
+                                            Vec2::new(20.0, 22.0),
+                                            if saved { ACCENT } else { MUTED },
+                                        )
+                                        .on_hover_text(if saved {
+                                            "已收藏，点击取消".to_string()
+                                        } else {
+                                            format!("收藏到「{}」", color_label(&r.color))
+                                        })
+                                    },
+                                )
+                                .inner;
+                            if btn.clicked() {
+                                self.toggle_saved(&r.plate, &r.color, Some(&r.image_path));
+                            }
+                        });
+                    }
+                });
+            });
+
+        // 收藏右栏：只显示当前颜色页下的收藏
+        if self.show_saved_panel {
+            egui::SidePanel::right("saved")
+                .exact_width(118.0)
+                .frame(saved_panel_frame())
+                .show(ctx, |ui| {
+                    let color = self.saved_color.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("收藏·{}", color_label(&color)))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(self.saved.count(&color).to_string())
+                                        .size(10.5)
+                                        .color(MUTED),
+                                )
+                                .on_hover_text(format!(
+                                    "收藏库：{}\n共 {} 条",
+                                    self.saved.path().display(),
+                                    self.saved.total()
+                                ));
+                            },
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    let entries: Vec<SavedPlate> =
+                        self.saved.entries_for(&color).cloned().collect();
+                    if entries.is_empty() {
+                        ui.label(RichText::new("还没有收藏").size(11.5).color(MUTED));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("点「最近」行尾 +").size(11.0).color(MUTED));
+                        return;
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // 紧凑列表：去掉标签自带的大内边距，行距压到 2px
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                            ui.spacing_mut().button_padding = Vec2::new(2.0, 2.0);
+                            for entry in &entries {
+                                let selected = self.display.as_ref().is_some_and(|d| {
+                                    d.plate == entry.plate && d.color == entry.color
+                                });
+                                ui.horizontal(|ui| {
+                                    let resp = ui
+                                        .selectable_label(
+                                            selected,
+                                            RichText::new(entry.plate.as_str()).size(12.5),
+                                        )
+                                        .on_hover_text(format!(
+                                            "收藏于 {} · 单击预览",
+                                            entry.saved_at.format("%Y-%m-%d %H:%M")
+                                        ));
+                                    if resp.clicked() {
+                                        self.show_saved(ctx, entry);
+                                    }
+                                    let btn = ui
+                                        .with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                tiny_button(
+                                                    ui,
+                                                    "×",
+                                                    Vec2::new(16.0, 18.0),
+                                                    MUTED,
+                                                )
+                                                .on_hover_text("移出收藏")
+                                            },
+                                        )
+                                        .inner;
+                                    if btn.clicked() {
+                                        if let Err(e) =
+                                            self.saved.remove(&entry.plate, &entry.color)
+                                        {
+                                            self.status_msg = format!("移除失败：{e}");
+                                        } else {
+                                            self.status_msg =
+                                                format!("已移出收藏 {}", entry.plate);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
+
+        // 颜色分页条：位于左栏与右栏之间，窗口变窄时自动换行
+        egui::TopBottomPanel::top("collections")
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in COLOR_OPTIONS {
+                        let count = self.saved.count(key);
+                        let selected = self.saved_color == *key;
+                        let resp = ui
+                            .selectable_label(selected, tab_text(label, count, color_swatch(key)))
+                            .on_hover_text(format!("{label}：{count} 张收藏"));
+                        if resp.clicked() {
+                            self.saved_color = (*key).to_string();
+                            self.show_saved_panel = true;
                         }
                     }
                 });
@@ -663,22 +1264,36 @@ impl eframe::App for PlateStudioApp {
                     .inner_margin(Margin::symmetric(28, 24)),
             )
             .show(ctx, |ui| {
-                let plate_text = self.rt.block_on(async {
-                    self.state
-                        .inner
-                        .read()
-                        .await
-                        .latest
+                // 主预览顶部：有牌 / 无牌。无牌只改界面，不写历史、不动 latest。
+                if self.generator.has_car_model() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("预览").size(12.5).color(MUTED));
+                        if ui
+                            .selectable_label(!self.no_plate, RichText::new("有牌").size(13.5))
+                            .clicked()
+                        {
+                            self.set_no_plate(false);
+                        }
+                        if ui
+                            .selectable_label(self.no_plate, RichText::new("无牌").size(13.5))
+                            .clicked()
+                        {
+                            self.set_no_plate(true);
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+
+                let (plate_text, meta) = if self.no_plate {
+                    ("无牌".to_string(), "仅车头背景，不放号牌".to_string())
+                } else {
+                    let plate_text = self
+                        .display
                         .as_ref()
                         .map(|r| r.plate.clone())
-                        .unwrap_or_else(|| "等待生成".into())
-                });
-                let meta = self.rt.block_on(async {
-                    self.state
-                        .inner
-                        .read()
-                        .await
-                        .latest
+                        .unwrap_or_else(|| "等待生成".into());
+                    let meta = self
+                        .display
                         .as_ref()
                         .map(|r| {
                             format!(
@@ -687,8 +1302,9 @@ impl eframe::App for PlateStudioApp {
                                 r.created_at.format("%H:%M:%S")
                             )
                         })
-                        .unwrap_or_else(|| self.status_msg.clone())
-                });
+                        .unwrap_or_else(|| self.status_msg.clone());
+                    (plate_text, meta)
+                };
 
                 // 整块预览区水平 + 垂直居中（不响应单击，避免误进全屏）
                 let area = ui.available_rect_before_wrap();
@@ -703,7 +1319,7 @@ impl eframe::App for PlateStudioApp {
                 let max_h = (resp_rect.height() - title_h - hint_h - 24.0).max(120.0);
 
                 let mut pending_copy: Option<String> = None;
-                if let Some(tex) = &self.preview_texture {
+                if let Some(tex) = self.active_texture() {
                     let aspect = tex.size()[0] as f32 / (tex.size()[1] as f32).max(1.0);
                     let mut w = max_w;
                     let mut h = w / aspect;
@@ -720,18 +1336,27 @@ impl eframe::App for PlateStudioApp {
                         Vec2::new((plate_text.chars().count() as f32 * 28.0).max(160.0), 52.0),
                     );
                     let title_id = ui.id().with("plate_title_copy");
-                    let title_resp = ui.interact(title_rect, title_id, egui::Sense::click());
+                    let title_sense = if self.no_plate {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    };
+                    let title_resp = ui.interact(title_rect, title_id, title_sense);
                     ui.painter().text(
                         title_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         &plate_text,
                         FontId::new(48.0, egui::FontFamily::Proportional),
-                        if title_resp.hovered() { ACCENT } else { INK },
+                        if !self.no_plate && title_resp.hovered() {
+                            ACCENT
+                        } else {
+                            INK
+                        },
                     );
-                    if title_resp.clicked() {
+                    if !self.no_plate && title_resp.clicked() {
                         pending_copy = Some(plate_text.clone());
                     }
-                    if title_resp.hovered() {
+                    if !self.no_plate && title_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         title_resp.on_hover_text("点击复制车牌号");
                     }
@@ -775,14 +1400,14 @@ impl eframe::App for PlateStudioApp {
                     );
                 } else {
                     ui.painter().text(
-                        egui::pos2(center.x, center.y - 20.0),
+                        egui::pos2(center.x, center.y - 45.0),
                         egui::Align2::CENTER_CENTER,
                         &plate_text,
                         FontId::new(48.0, egui::FontFamily::Proportional),
                         INK,
                     );
                     ui.painter().text(
-                        center,
+                        egui::pos2(center.x, center.y + 25.0),
                         egui::Align2::CENTER_CENTER,
                         "点击左侧「生成车牌」开始",
                         FontId::new(15.0, egui::FontFamily::Proportional),
@@ -793,5 +1418,61 @@ impl eframe::App for PlateStudioApp {
                     self.copy_plate(ui.ctx(), &p);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_plate_batch;
+
+    #[test]
+    fn batch_validation_reports_bad_plate_positions() {
+        let plates = vec![
+            "粤C12345".to_string(),
+            "粤C1234".to_string(),
+            "粤B67890".to_string(),
+        ];
+        let errors = validate_plate_batch(&plates, "blue");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("第 2 个"), "{:?}", errors);
+
+        // 同为 8 位，小型/大型新能源必须选对颜色
+        let plates = vec!["粤AD12345".to_string(), "粤A12345D".to_string()];
+        assert_eq!(validate_plate_batch(&plates, "green_car").len(), 1);
+        assert_eq!(validate_plate_batch(&plates, "green_truck").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_generation_reuses_single_generate_path() {
+        use crate::generator::PlateGenerator;
+        use crate::state::AppState;
+        use std::sync::Arc;
+
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        let generator = Arc::new(PlateGenerator::new(&assets).expect("assets"));
+        let state = AppState::new(assets, output, 19999);
+
+        let mut records = Vec::new();
+        for plate in ["粤C12345", "粤B67890"] {
+            let record = crate::api::generate_from_gui(
+                &state,
+                generator.clone(),
+                Some(plate.to_string()),
+                Some("blue".to_string()),
+                false,
+            )
+            .await
+            .expect("generate");
+            records.push(record);
+        }
+
+        assert_eq!(records.len(), 2);
+        assert!(std::path::Path::new(&records[0].image_path).exists());
+        assert!(std::path::Path::new(&records[1].image_path).exists());
+        let data = state.inner.read().await;
+        assert_eq!(data.history.len(), 2);
+        assert_eq!(data.latest.as_ref().unwrap().plate, "粤B67890");
     }
 }

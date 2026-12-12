@@ -1,5 +1,5 @@
-//! 车牌图片合成（复用 plate_model / font_model 素材）
-//! 高清硬贴字 + 可选居中场景图（便于相机识别）。
+//! 车牌图片合成（复用 plate_model / font_model / car_model 素材）
+//! 高清硬贴字 + 车头场景贴牌（便于相机识别）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,14 +12,42 @@ use crate::plate_number::{self, is_letter, DIGITS, LETTERS};
 /// 高清：相对标准 440×140 / 480×140 放大倍数
 pub const RENDER_SCALE: u32 = 3;
 
-/// 场景图尺寸（车牌居中铺在暗底上，方便相机/识别器定位）
+/// 可选号牌样式：`(API 键, 中文名)`。键同时决定底板文件名 `{key}_140.PNG`，
+/// GUI、API 文档与索引共用这份定义。
+pub const COLOR_OPTIONS: &[(&str, &str)] = &[
+    ("blue", "蓝牌"),
+    ("yellow", "黄牌"),
+    ("green_car", "新能源"),
+    ("green_truck", "新能源卡"),
+    ("white", "警车"),
+    ("white_army", "军车"),
+    ("black", "港澳"),
+    ("black_shi", "使领馆"),
+];
+
+/// 场景图尺寸（车牌贴在车头安装位，方便相机/识别器定位）
 pub const SCENE_W: u32 = 1280;
 pub const SCENE_H: u32 = 720;
+
+/// 车头底图文件名（位于 assets/car_model/）
+const CAR_MODEL_FILE: &str = "audi_front.png";
+
+/// 贴牌模式的车头裁剪区（相对 audi_front.png 的像素坐标），裁到车牌附近放大号牌
+const CAR_ZOOM_RECT: (u32, u32, u32, u32) = (108, 55, 500, 281);
+
+/// 号牌安装位（基于裁剪后的车头画面量取的归一化坐标）
+const CAR_PLATE_CENTER_X: f32 = 0.5000;
+const CAR_PLATE_CENTER_Y: f32 = 0.5854;
+const CAR_PLATE_HEIGHT_RATIO: f32 = 0.3667;
 
 #[derive(Clone)]
 pub struct PlateGenerator {
     plate_model_dir: PathBuf,
     fonts: HashMap<String, GrayImage>,
+    /// 预缩放到 SCENE_W×SCENE_H 的贴牌用车头底图；缺失时回退旧黑底场景
+    car_scene: Option<RgbImage>,
+    /// 完整车头底图，用于无牌预览，避免放大车牌附近的修补痕迹
+    car_scene_wide: Option<RgbImage>,
 }
 
 impl PlateGenerator {
@@ -66,9 +94,12 @@ impl PlateGenerator {
             fonts.insert(stem, img);
         }
 
+        let (car_scene, car_scene_wide) = load_car_scenes(assets);
         Ok(Self {
             plate_model_dir,
             fonts,
+            car_scene,
+            car_scene_wide,
         })
     }
 
@@ -98,18 +129,34 @@ impl PlateGenerator {
         for (i, ch) in chars.iter().enumerate() {
             let font = self.load_font_for_char(plate, *ch, base_h)?;
             let bbox = locations[i];
-            let is_red =
-                (*ch == '警' || *ch == '使' || *ch == '领') || (i == 0 && is_letter(*ch));
+            // 警/领 恒为红色；使馆新式（末位「使」）为白色，旧式（首位「使」）为红色；
+            // 军车等以字母开头的号牌，首位字头为红色
+            let is_red = *ch == '警'
+                || *ch == '领'
+                || (*ch == '使' && i == 0)
+                || (i == 0 && is_letter(*ch));
             paste_font(&mut plate_img, font, bbox, bg_color, is_red);
         }
 
         Ok(plate_img)
     }
 
-    /// 默认输出：高清车牌居中放在 1280×720 暗底场景上（更易被相机框选识别）
+    /// 默认输出：号牌贴在车头安装位；底图缺失时回退到居中黑底场景。
     pub fn generate(&self, plate: &str, bg_color: &str) -> Result<RgbImage> {
         let plate_img = self.generate_plate_only(plate, bg_color)?;
-        Ok(compose_centered_scene(&plate_img))
+        Ok(match &self.car_scene {
+            Some(scene) => compose_car_scene(scene, &plate_img),
+            None => compose_centered_scene(&plate_img),
+        })
+    }
+
+    /// 无牌车头场景（仅界面预览用）；保留完整车头，底图缺失时返回 None。
+    pub fn generate_no_plate(&self) -> Option<RgbImage> {
+        self.car_scene_wide.clone()
+    }
+
+    pub fn has_car_model(&self) -> bool {
+        self.car_scene.is_some()
     }
 
     fn load_font_for_char(&self, plate: &str, ch: char, base_h: u32) -> Result<&GrayImage> {
@@ -148,7 +195,78 @@ impl PlateGenerator {
     }
 }
 
-/// 把车牌居中贴到暗色场景，宽度约占画面 72%
+/// 载入车头底图：贴牌用紧凑裁剪，无牌预览保留完整车头；缺失时回退旧黑底场景。
+fn load_car_scenes(assets: &Path) -> (Option<RgbImage>, Option<RgbImage>) {
+    let path = assets.join("car_model").join(CAR_MODEL_FILE);
+    let full = match image::open(&path) {
+        Ok(img) => img.to_rgb8(),
+        Err(e) => {
+            tracing::warn!(
+                "车头底图不可用({e})，回退黑底场景：{}",
+                path.display()
+            );
+            return (None, None);
+        }
+    };
+
+    let wide = imageops::resize(&full, SCENE_W, SCENE_H, imageops::FilterType::Lanczos3);
+    let (x, y, w, h) = CAR_ZOOM_RECT;
+    if x.saturating_add(w) > full.width() || y.saturating_add(h) > full.height() {
+        tracing::warn!(
+            "车头底图尺寸 {}x{} 与裁剪参数不符，贴牌模式回退完整图",
+            full.width(),
+            full.height()
+        );
+        return (Some(wide.clone()), Some(wide));
+    }
+
+    let zoom = imageops::crop_imm(&full, x, y, w, h).to_image();
+    let zoomed = imageops::resize(&zoom, SCENE_W, SCENE_H, imageops::FilterType::Lanczos3);
+    (Some(zoomed), Some(wide))
+}
+
+/// 号牌按安装位高度等比缩放；7 位与 8 位新能源的宽度差自然保留。
+fn plate_target_size(plate_w: u32, plate_h: u32) -> (u32, u32) {
+    let target_h = ((SCENE_H as f32) * CAR_PLATE_HEIGHT_RATIO).round() as u32;
+    let target_h = target_h.max(1);
+    let target_w = ((target_h as f32) * plate_w as f32 / plate_h.max(1) as f32).round() as u32;
+    (target_w.max(1), target_h)
+}
+
+/// 把车牌贴到车头底图的安装位，并给白边加一圈深色框。
+pub fn compose_car_scene(scene: &RgbImage, plate: &RgbImage) -> RgbImage {
+    let mut canvas = scene.clone();
+    let (target_w, target_h) = plate_target_size(plate.width(), plate.height());
+    let resized = imageops::resize(plate, target_w, target_h, imageops::FilterType::Lanczos3);
+
+    let cx = (SCENE_W as f32 * CAR_PLATE_CENTER_X).round() as i64;
+    let cy = (SCENE_H as f32 * CAR_PLATE_CENTER_Y).round() as i64;
+    let x = cx - target_w as i64 / 2;
+    let y = cy - target_h as i64 / 2;
+
+    draw_plate_frame(&mut canvas, x, y, target_w, target_h, 3);
+    imageops::overlay(&mut canvas, &resized, x, y);
+    canvas
+}
+
+/// 在车牌外沿画 pad 像素深色框，模拟原车号牌支架。
+fn draw_plate_frame(canvas: &mut RgbImage, x: i64, y: i64, w: u32, h: u32, pad: i64) {
+    let color = Rgb([8, 10, 12]);
+    let (x0, y0) = (x - pad, y - pad);
+    let (x1, y1) = (x + w as i64 + pad, y + h as i64 + pad);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            if xx >= x && xx < x + w as i64 && yy >= y && yy < y + h as i64 {
+                continue;
+            }
+            if xx >= 0 && yy >= 0 && (xx as u32) < canvas.width() && (yy as u32) < canvas.height() {
+                canvas.put_pixel(xx as u32, yy as u32, color);
+            }
+        }
+    }
+}
+
+/// 回退方案：把车牌居中贴到暗色场景，宽度约占画面 72%。
 pub fn compose_centered_scene(plate: &RgbImage) -> RgbImage {
     let mut canvas = RgbImage::from_pixel(SCENE_W, SCENE_H, Rgb([18, 22, 28]));
     let target_w = ((SCENE_W as f32) * 0.72).round() as u32;
@@ -166,7 +284,8 @@ pub fn compose_centered_scene(plate: &RgbImage) -> RgbImage {
 fn split_id(plate: &str) -> usize {
     if plate.contains('警') {
         1
-    } else if plate.contains('使') {
+    } else if plate.contains('使') || plate.contains('领') {
+        // 使馆/领馆号牌的分隔点在第 4 字之后，与底板圆点对齐
         4
     } else {
         2
@@ -245,5 +364,38 @@ fn paste_font(img: &mut RgbImage, font: &GrayImage, bbox: [i32; 4], bg_color: &s
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assets_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets")
+    }
+
+    #[test]
+    fn target_size_scales_by_height() {
+        let (w7, h7) = plate_target_size(1320, 420);
+        let (w8, h8) = plate_target_size(1440, 420);
+        assert_eq!(h7, h8);
+        assert!(w8 > w7, "8 位号牌应比 7 位更宽：{w8} vs {w7}");
+        assert_eq!(h7, (SCENE_H as f32 * CAR_PLATE_HEIGHT_RATIO).round() as u32);
+    }
+
+    #[test]
+    fn car_scene_has_plate_and_no_plate_variants() {
+        let gen = PlateGenerator::new(assets_dir()).expect("assets");
+        assert!(gen.has_car_model(), "缺少 assets/car_model/audi_front.png");
+
+        let with_plate = gen.generate("粤C12345", "blue").expect("generate");
+        let no_plate = gen.generate_no_plate().expect("car scene");
+        assert_eq!((with_plate.width(), with_plate.height()), (SCENE_W, SCENE_H));
+        assert_eq!((no_plate.width(), no_plate.height()), (SCENE_W, SCENE_H));
+        assert_ne!(with_plate.as_raw(), no_plate.as_raw());
+
+        let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/test_无牌.png");
+        gen.save_image(&no_plate, &out).expect("save no plate");
     }
 }

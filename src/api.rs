@@ -1,8 +1,10 @@
 //! 本机 HTTP API + WebSocket，供其他 AI / 脚本连接
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
-use crate::generator::PlateGenerator;
+use crate::generator::{PlateGenerator, COLOR_OPTIONS};
 use crate::plate_number::{self, infer_bg_color};
 use crate::state::{AppState, PlateRecord};
 
@@ -43,6 +45,31 @@ pub struct HealthResponse {
     pub version: &'static str,
 }
 
+#[derive(Serialize)]
+pub struct ColorInfo {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct EndpointInfo {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub summary: &'static str,
+}
+
+/// `GET /api/v1` 自描述索引：Agent 只需拉一次就能知道全部接口与参数
+#[derive(Serialize)]
+pub struct ApiIndex {
+    pub service: &'static str,
+    pub version: &'static str,
+    pub description: &'static str,
+    pub colors: Vec<ColorInfo>,
+    pub endpoints: Vec<EndpointInfo>,
+    pub examples: serde_json::Value,
+    pub notes: Vec<&'static str>,
+}
+
 #[derive(Deserialize)]
 pub struct HistoryQuery {
     pub limit: Option<usize>,
@@ -55,14 +82,87 @@ pub struct FullscreenRequest {
     pub toggle: Option<bool>,
 }
 
+#[derive(Deserialize)]
+pub struct BatchGenerateRequest {
+    /// 生成数量，默认 1
+    pub count: Option<usize>,
+    pub color: Option<String>,
+    /// 批量默认不带图，附带时数量受限
+    pub include_image: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct BatchGenerateResponse {
+    pub plates: Vec<PlateRecord>,
+}
+
+/// 单次批量上限；附带 base64 时更小，避免响应体过大
+pub const MAX_BATCH: usize = 50;
+pub const MAX_BATCH_IMAGES: usize = 10;
+
+fn validate_batch(count: usize, include_image: bool) -> Result<(), String> {
+    if !(1..=MAX_BATCH).contains(&count) {
+        return Err(format!("count 需在 1..={MAX_BATCH} 之间，当前 {count}"));
+    }
+    if include_image && count > MAX_BATCH_IMAGES {
+        return Err(format!(
+            "附带图片时 count 不能超过 {MAX_BATCH_IMAGES}；只要号码请设 include_image=false"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct FullscreenResponse {
     pub enabled: bool,
 }
 
+/// 绑定监听端口：
+/// - 若指定 `custom_port`，仅尝试绑定该端口，失败则返回错误；
+/// - 若未指定，从 `DEFAULT_PORT` (18765) 开始递增尝试绑定（最多顺延 100 个端口），直到成功。
+pub async fn bind_listener(
+    custom_port: Option<u16>,
+) -> anyhow::Result<(tokio::net::TcpListener, u16)> {
+    if let Some(port) = custom_port {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("指定端口 {port} 绑定失败"))?;
+        return Ok((listener, port));
+    }
+
+    let start_port = crate::state::DEFAULT_PORT;
+    let max_port = start_port.saturating_add(100);
+
+    for port in start_port..=max_port {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                if port != start_port {
+                    info!("默认端口 {start_port} 已被占用，已自动递增切换至可用端口 {port}");
+                }
+                return Ok((listener, port));
+            }
+            Err(e) => {
+                let is_addr_in_use = e.kind() == std::io::ErrorKind::AddrInUse
+                    || e.raw_os_error() == Some(10048) // Windows WSAEADDRINUSE
+                    || e.raw_os_error() == Some(98); // Linux EADDRINUSE
+                if is_addr_in_use {
+                    tracing::debug!("端口 {port} 已被占用，尝试下一个端口...");
+                    continue;
+                }
+                return Err(anyhow::anyhow!("绑定端口 {port} 失败: {e}"));
+            }
+        }
+    }
+
+    anyhow::bail!("无法在端口范围 {start_port}..={max_port} 内找到可用端口");
+}
+
 pub async fn start_api_server(
     state: AppState,
     generator: Arc<PlateGenerator>,
+    listener: tokio::net::TcpListener,
     port: u16,
 ) -> anyhow::Result<()> {
     let ctx = ApiCtx {
@@ -71,8 +171,11 @@ pub async fn start_api_server(
     };
 
     let app = Router::new()
+        .route("/", get(api_index))
+        .route("/api/v1", get(api_index))
         .route("/health", get(health))
         .route("/api/v1/plates/generate", post(generate))
+        .route("/api/v1/plates/batch", post(generate_batch))
         .route("/api/v1/plates/latest", get(latest))
         .route("/api/v1/plates", get(history))
         .route("/api/v1/ui/fullscreen", get(get_fullscreen).post(set_fullscreen))
@@ -80,9 +183,6 @@ pub async fn start_api_server(
         .layer(CorsLayer::permissive())
         .with_state(ctx);
 
-    // 0.0.0.0：本机 + 局域网均可访问
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let lan_urls = crate::netutil::lan_base_urls(port);
     {
         let mut data = state.inner.write().await;
@@ -110,6 +210,76 @@ async fn health() -> Json<HealthResponse> {
         service: "plate-studio",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+async fn api_index() -> Json<ApiIndex> {
+    Json(ApiIndex {
+        service: "plate-studio",
+        version: env!("CARGO_PKG_VERSION"),
+        description: "中国机动车号牌图像生成（本机/局域网 HTTP + WebSocket）",
+        colors: COLOR_OPTIONS
+            .iter()
+            .copied()
+            .map(|(key, label)| ColorInfo { key, label })
+            .collect(),
+        endpoints: vec![
+            EndpointInfo { method: "GET", path: "/api/v1", summary: "本索引（接口与参数说明）" },
+            EndpointInfo { method: "GET", path: "/", summary: "同 /api/v1，方便直接访问基址" },
+            EndpointInfo { method: "GET", path: "/health", summary: "存活探测" },
+            EndpointInfo { method: "POST", path: "/api/v1/plates/generate", summary: "生成一张号牌" },
+            EndpointInfo { method: "POST", path: "/api/v1/plates/batch", summary: "批量生成（最多 50 张）" },
+            EndpointInfo { method: "GET", path: "/api/v1/plates/latest", summary: "最近一次生成" },
+            EndpointInfo { method: "GET", path: "/api/v1/plates?limit=N", summary: "历史记录（N ≤ 100）" },
+            EndpointInfo { method: "GET", path: "/api/v1/ui/fullscreen", summary: "查询全屏状态" },
+            EndpointInfo { method: "POST", path: "/api/v1/ui/fullscreen", summary: "设置/切换全屏（仅 GUI 实例）" },
+            EndpointInfo { method: "WS", path: "/api/v1/events", summary: "事件推送：plate_generated / fullscreen_changed" },
+        ],
+        examples: serde_json::json!({
+            "generate_random": {"random": true, "color": "green_car", "include_image": false},
+            "generate_fixed": {"plate": "粤C12345", "color": "blue"},
+            "batch": {"count": 5, "color": "blue", "include_image": false},
+            "fullscreen": {"enabled": true}
+        }),
+        notes: vec![
+            "random=true 时忽略 plate",
+            "未指定 color 时按号码推断底色",
+            "自动化建议 include_image=false；批量附带图片时 count 上限 10",
+            "image_path 是服务端本地路径，跨机请用 include_image 或读取 latest 的 image_base64",
+            "收藏库仅界面操作，没有 HTTP 接口",
+        ],
+    })
+}
+
+async fn generate_batch(
+    State(ctx): State<ApiCtx>,
+    Json(req): Json<BatchGenerateRequest>,
+) -> Result<Json<BatchGenerateResponse>, ApiError> {
+    let include_image = req.include_image.unwrap_or(false);
+    let count = req.count.unwrap_or(1);
+    validate_batch(count, include_image).map_err(ApiError::bad_request)?;
+
+    let mut plates = Vec::with_capacity(count);
+    for _ in 0..count {
+        let record = do_generate(
+            &ctx,
+            GenerateRequest {
+                plate: None,
+                color: req.color.clone(),
+                random: Some(true),
+                include_image: Some(include_image),
+            },
+            "api",
+            include_image,
+        )
+        .await?;
+        plates.push(record);
+    }
+
+    {
+        let mut data = ctx.state.inner.write().await;
+        data.log(format!("API 批量生成 {count} 张号牌"));
+    }
+    Ok(Json(BatchGenerateResponse { plates }))
 }
 
 async fn get_fullscreen(State(ctx): State<ApiCtx>) -> Json<FullscreenResponse> {
@@ -226,6 +396,16 @@ async fn handle_socket(mut socket: WebSocket, ctx: ApiCtx) {
     data.log("WebSocket 客户端已断开");
 }
 
+/// 输出文件名：车牌 + 毫秒时间戳 + 端口，多开并发生成不会互相覆盖。
+pub fn output_image_path(output_dir: &Path, plate: &str, port: u16) -> std::path::PathBuf {
+    let safe_name: String = plate.chars().map(|c| if c == '/' { '_' } else { c }).collect();
+    let filename = format!(
+        "{safe_name}_{}_{port}.png",
+        Local::now().format("%H%M%S_%3f")
+    );
+    output_dir.join(filename)
+}
+
 pub async fn do_generate(
     ctx: &ApiCtx,
     req: GenerateRequest,
@@ -245,11 +425,11 @@ pub async fn do_generate(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ApiError::bad_request("请提供 plate 或设置 random=true"))?
             .to_string();
-        plate_number::validate_plate(&plate).map_err(ApiError::bad_request)?;
         let color = req
             .color
             .clone()
             .unwrap_or_else(|| infer_bg_color(&plate));
+        plate_number::validate_plate_for_color(&plate, &color).map_err(ApiError::bad_request)?;
         (plate, color)
     };
 
@@ -258,9 +438,8 @@ pub async fn do_generate(
         .generate(&plate, &color)
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let safe_name: String = plate.chars().map(|c| if c == '/' { '_' } else { c }).collect();
-    let filename = format!("{safe_name}_{}.png", Local::now().format("%H%M%S"));
-    let path = ctx.state.output_dir.join(&filename);
+    let port = ctx.state.inner.read().await.api_port;
+    let path = output_image_path(&ctx.state.output_dir, &plate, port);
     ctx.generator
         .save_image(&img, &path)
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -348,5 +527,22 @@ impl IntoResponse for ApiError {
         }
         let body = Json(serde_json::json!({ "error": self.message }));
         (self.status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_limits_are_enforced() {
+        assert!(validate_batch(1, false).is_ok());
+        assert!(validate_batch(MAX_BATCH, false).is_ok());
+        assert!(validate_batch(0, false).is_err());
+        assert!(validate_batch(MAX_BATCH + 1, false).is_err());
+
+        assert!(validate_batch(MAX_BATCH_IMAGES, true).is_ok());
+        assert!(validate_batch(MAX_BATCH_IMAGES + 1, true).is_err());
+        assert!(validate_batch(MAX_BATCH, true).is_err());
     }
 }
