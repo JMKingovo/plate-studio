@@ -2,8 +2,13 @@
 /dist/
 /output/*.jpg
 /output/*.png
-/output/*.png
 !/output/.gitkeep
+/data/
+/plate-studio-windows/
+/plate-studio-skills/
+/plate-studio-windows.zip
+/plate-studio-skills.zip
 *.pdb
 *.exe
 .DS_Store
+.zcode/

@@ -66,9 +66,6 @@ pub struct SharedData {
     pub lan_urls: Vec<String>,
     /// GUI 轮询用：每次生成递增
     pub generation_seq: u64,
-    pub custom_plate: String,
-    pub selected_color: String,
-    pub use_random: bool,
     /// 界面车牌全屏预览（可由 API / GUI 共同控制）
     pub plate_fullscreen: bool,
 }
@@ -84,23 +81,23 @@ impl SharedData {
             api_error: None,
             lan_urls: Vec::new(),
             generation_seq: 0,
-            custom_plate: "粤C12345".into(),
-            selected_color: "blue".into(),
-            use_random: true,
             plate_fullscreen: false,
         }
     }
 
     pub fn push_record(&mut self, record: PlateRecord) {
         self.generation_seq += 1;
-        // 历史列表不存 base64，减小内存
+        // 历史与 latest 都不存 base64：base64 只随本次接口响应返回；
+        // latest 接口需要时按 image_path 即时读取，避免 UI 每帧克隆大字符串。
         let mut hist = record.clone();
         hist.image_base64 = None;
         self.history.push_front(hist);
         while self.history.len() > HISTORY_LIMIT {
             self.history.pop_back();
         }
-        self.latest = Some(record);
+        let mut latest = record;
+        latest.image_base64 = None;
+        self.latest = Some(latest);
     }
 
     pub fn log(&mut self, message: impl Into<String>) {
