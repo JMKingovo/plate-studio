@@ -7,12 +7,13 @@
 ## 功能
 
 - 生成蓝牌 / 黄牌 / 新能源绿牌 / 白牌 / 黑牌等单层车牌图片
-- 默认输出车头场景：有牌时自动裁到车牌附近放大号牌；主预览可切换「无牌」完整车头（仅界面预览）
+- 默认输出完整车头场景：号牌按真实比例贴装，保留车灯/中网等车身语境；主预览可切换「无牌」纯车头（仅界面预览）
 - 界面大字显示最新车牌号与预览
 - 「指定」支持批量输入：每行一个车牌（也支持逗号/空格分隔、自动去重），一次生成多张
 - 收藏车牌：按颜色归档、落盘保存，重启不丢；多开实例共享同一份收藏库
 - 支持多开：首开默认监听 `18765`，后续多开实例端口自动按 `18766`、`18767`... 依次顺延递增（窗口标题与顶栏同步显示所属端口）
 - HTTP API：监听 `0.0.0.0:<端口>`（本机 + 局域网可访问），支持通过 `--port <端口>` 手动指定
+- 输出目录默认只保留最近 500 张生成图，启动时清理更早的生成图（可用环境变量 `PLATE_STUDIO_OUTPUT_KEEP` 调整数量，设为 `0` 关闭清理）
 - WebSocket 推送：有新车牌或全屏状态变更时实时通知订阅方
 
 ## Agent Skill
@@ -28,7 +29,7 @@
 
 ## 运行
 
-依赖：Rust 1.75+，素材目录 `assets/plate_model` 与 `assets/font_model`（已随项目提供）。
+依赖：Rust 1.75+，素材目录 `assets/plate_model`、`assets/font_model`、`assets/font_model_hd` 与 `assets/font_model_green_hd`（已随项目提供；高清字形目录缺失时会自动回退旧字形）。
 
 ```bash
 cd plate-studio
@@ -153,6 +154,8 @@ cargo build --release
 bash scripts/package-windows.sh
 ```
 
+Windows 下也可直接双击仓库根目录的 `package-windows.bat`，它会自动调用 Git Bash 执行同一脚本，结束后暂停显示结果（打包会覆盖 `dist/` 和两个发行 zip，不改动源码）。
+
 产物：
 
 | 文件 | 内容 |
@@ -179,6 +182,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 plate-studio.exe
 assets/plate_model/
 assets/font_model/
+assets/font_model_hd/   # 可选：GA 36 高清字形（缺失时回退 font_model）
+assets/font_model_green_hd/  # 可选：新能源 8 位高清字形
 output/          # 可空，运行时自动创建
 data/            # 可空，收藏库运行时自动创建
 api-ms-win-core-path-l1-1-0.dll   # 可选，旧版 Windows 的 PathCch shim
@@ -204,4 +209,4 @@ plate-studio/
 
 ## 素材来源
 
-底板与字体素材来自开源项目 [chinese_license_plate_generator](https://github.com/Pengfei8324/chinese_license_plate_generator)；本软件用 Rust 重写了合成与对外 API，不依赖 Python。车头场景底图位于 `assets/car_model/audi_front.png`，由车辆照片裁剪并去除原号牌后生成。
+底板与字体素材来自开源项目 [chinese_license_plate_generator](https://github.com/Pengfei8324/chinese_license_plate_generator)；本软件用 Rust 重写了合成与对外 API，不依赖 Python。`assets/font_model_hd` 的高清字形按 GA 36 标准字样提取并做抗锯齿处理，`assets/font_model_green_hd` 由原新能源字形平滑放大生成；蓝牌底色按现行 GA 36-2018 与真实车牌实拍观感校准（替代旧素材偏暗的 2007 标准色），新能源绿牌同步改为现行配色。车头场景底图位于 `assets/car_model/audi_front.png`，由车辆照片裁剪并去除原号牌后生成。

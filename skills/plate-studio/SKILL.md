@@ -37,7 +37,7 @@ examples:
 |----|------|
 | 监听地址 | `0.0.0.0:<端口>`（默认 `18765`；多开时按 `18766`、`18767`... 自动递增，亦可用 `--port <PORT>` 指定） |
 | 服务基址 | `http://<主机>:<端口>`（各窗口标题及顶栏均显式标注当前实例端口） |
-| 默认成图 | `1280×720` 车头场景，有牌时自动裁到号牌附近放大（文件名包含毫秒与端口，多开并发无冲突） |
+| 默认成图 | `1280×720` 完整车头场景，号牌按真实比例贴装（文件名包含毫秒与端口，多开并发无冲突） |
 
 发行目录须保持同级结构：
 
@@ -45,6 +45,8 @@ examples:
 plate-studio.exe
 assets/plate_model/
 assets/font_model/
+assets/font_model_hd/             # GA 36 高清字形（缺失时回退 font_model）
+assets/font_model_green_hd/       # 新能源 8 位高清字形（缺失时回退 green_*）
 assets/car_model/                 # 车头场景底图
 api-ms-win-core-path-l1-1-0.dll   # 打包时附带的 Windows 兼容 DLL
 output/                          # 运行时自动创建
