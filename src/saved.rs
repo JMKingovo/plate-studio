@@ -3,14 +3,66 @@
 //! 每次写入都先从磁盘重读再合并，避免多个实例互相覆盖；写盘用临时文件 + rename
 //! 保证不会留下半截文件。
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
+use crate::generator::RENDER_VERSION;
+
 pub const STORE_FILE: &str = "saved_plates.json";
+
+/// 简单跨进程文件锁：先创建 `saved_plates.json.lock` 成功者获得写权限；
+/// 崩溃遗留的锁超过 10 秒视为过期可清理。所有写操作必须持有此锁。
+struct StoreLock {
+    path: PathBuf,
+}
+
+impl StoreLock {
+    fn acquire(target: &Path) -> Result<Self> {
+        let path = target.with_extension("json.lock");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{} {}", std::process::id(), Local::now().timestamp());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| SystemTime::now().duration_since(t).ok())
+                        .is_some_and(|age| age > Duration::from_secs(10));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "收藏库被其他实例占用，请稍后重试: {}",
+                            path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("创建收藏库锁 {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedPlate {
@@ -20,6 +72,9 @@ pub struct SavedPlate {
     /// 收藏时对应生成图的路径；文件被清理后可按 plate+color 重新出图
     #[serde(default)]
     pub image_path: Option<String>,
+    /// 生成该图时的视觉渲染版本；旧版本图会在展示时自动重绘
+    #[serde(default)]
+    pub render_version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +190,7 @@ impl SavedStore {
 
     /// 收藏一条；已存在返回 `Ok(false)`。写入前会合并磁盘上的最新内容。
     pub fn add(&mut self, plate: &str, color: &str, image_path: Option<&str>) -> Result<bool> {
+        let _lock = StoreLock::acquire(&self.path)?;
         let mut plates = read_plates(&self.path);
         if plates
             .iter()
@@ -150,6 +206,7 @@ impl SavedStore {
                 color: color.to_string(),
                 saved_at: Local::now(),
                 image_path: image_path.map(str::to_string),
+                render_version: RENDER_VERSION,
             },
         );
         write_plates(&self.path, &plates)?;
@@ -158,6 +215,7 @@ impl SavedStore {
     }
 
     pub fn remove(&mut self, plate: &str, color: &str) -> Result<bool> {
+        let _lock = StoreLock::acquire(&self.path)?;
         let mut plates = read_plates(&self.path);
         let before = plates.len();
         plates.retain(|p| !(p.plate == plate && p.color == color));
@@ -170,16 +228,20 @@ impl SavedStore {
         Ok(true)
     }
 
-    /// 原图被清理后重新出图，把新路径写回收藏项。
+    /// 原图被清理或视觉版本过期后重新出图，把新路径/版本写回收藏项。
     pub fn set_image_path(&mut self, plate: &str, color: &str, image_path: &str) -> Result<()> {
+        let _lock = StoreLock::acquire(&self.path)?;
         let mut plates = read_plates(&self.path);
         let mut changed = false;
         if let Some(entry) = plates
             .iter_mut()
             .find(|p| p.plate == plate && p.color == color)
         {
-            if entry.image_path.as_deref() != Some(image_path) {
+            if entry.image_path.as_deref() != Some(image_path)
+                || entry.render_version != RENDER_VERSION
+            {
                 entry.image_path = Some(image_path.to_string());
+                entry.render_version = RENDER_VERSION;
                 changed = true;
             }
         } else {
@@ -271,6 +333,28 @@ mod tests {
         // A 轮询后也能看到 B 的写入
         assert!(a.reload_if_changed());
         assert!(a.contains("粤B22222", "blue"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_threads_do_not_lose_updates() {
+        let dir = temp_dir();
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = SavedStore::load(&d);
+                for i in 0..8 {
+                    let plate = format!("粤A{:05}", t * 100 + i);
+                    store.add(&plate, "blue", None).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let merged = SavedStore::load(&dir);
+        assert_eq!(merged.total(), 32);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

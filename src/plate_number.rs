@@ -282,8 +282,8 @@ pub fn generate_random(rng: &mut impl Rng, prefer_color: Option<&str>) -> (Strin
             "yellow" => {
                 let mut p = generate_blue(rng, 7);
                 if rng.random_bool(0.35) {
-                    // 「试」字暂无素材，随机只用 学/挂（校验仍接受 试）
-                    let suffix = *['学', '挂'].choose(rng).unwrap();
+                    // 黄牌专用后缀：学/挂/试（均有高清字形）
+                    let suffix = *['学', '挂', '试'].choose(rng).unwrap();
                     let chars: Vec<char> = p.chars().collect();
                     p = chars[..6].iter().collect::<String>();
                     p.push(suffix);
@@ -324,7 +324,9 @@ pub fn generate_random(rng: &mut impl Rng, prefer_color: Option<&str>) -> (Strin
                     s
                 }
             }
-            _ => generate_blue(rng, 7),
+            "blue" => generate_blue(rng, 7),
+            // 未知颜色按默认随机，避免返回不存在的颜色键
+            _ => return generate_random(rng, None),
         };
         return (plate, color.to_string());
     }
@@ -381,9 +383,26 @@ pub fn validate_plate(plate: &str) -> Result<(), String> {
     )
 }
 
+/// 校验颜色键是否属于 `COLOR_OPTIONS`（与底板素材一致）。
+pub fn validate_color(color: &str) -> Result<(), String> {
+    if crate::generator::COLOR_OPTIONS
+        .iter()
+        .any(|(key, _)| *key == color)
+    {
+        return Ok(());
+    }
+    let keys = crate::generator::COLOR_OPTIONS
+        .iter()
+        .map(|(key, _)| *key)
+        .collect::<Vec<_>>()
+        .join(" / ");
+    Err(format!("未知颜色「{color}」，可选：{keys}"))
+}
+
 /// 校验号码格式 + 与所选颜色是否匹配，供界面与 API 共用。
 /// 每种颜色按自己的真实格式校验，提示文案也随之不同。
 pub fn validate_plate_for_color(plate: &str, color: &str) -> Result<(), String> {
+    validate_color(color)?;
     let n = plate.chars().count();
     if n != 7 && n != 8 {
         return Err(format!("车牌长度应为 7 或 8，当前为 {n}"));
@@ -527,6 +546,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unknown_color_is_rejected() {
+        assert!(validate_color("blue").is_ok());
+        let err = validate_plate_for_color("粤C12345", "purple").unwrap_err();
+        assert!(err.contains("未知颜色"), "{err}");
+        // 随机路径遇到未知颜色也应返回真实存在的颜色键
+        let mut rng = rand::rng();
+        let (plate, color) = generate_random(&mut rng, Some("purple"));
+        assert!(validate_color(&color).is_ok(), "{color}");
+        assert!(validate_plate_for_color(&plate, &color).is_ok(), "{plate}/{color}");
     }
 
     #[test]

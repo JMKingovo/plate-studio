@@ -329,20 +329,20 @@ async fn generate(
 }
 
 async fn latest(State(ctx): State<ApiCtx>) -> Result<Json<PlateRecord>, ApiError> {
-    let data = ctx.state.inner.read().await;
-    match &data.latest {
-        Some(r) => {
-            let mut out = r.clone();
-            // 按需读盘补 base64
-            if out.image_base64.is_none() {
-                if let Ok(bytes) = std::fs::read(&out.image_path) {
-                    out.image_base64 = Some(B64.encode(bytes));
-                }
-            }
-            Ok(Json(out))
+    let mut out = {
+        let data = ctx.state.inner.read().await;
+        match &data.latest {
+            Some(r) => r.clone(),
+            None => return Err(ApiError::not_found("尚无生成记录")),
         }
-        None => Err(ApiError::not_found("尚无生成记录")),
+    };
+    // 锁外按需读盘补 base64，避免大文件 IO 阻塞其他请求
+    if out.image_base64.is_none() {
+        if let Ok(bytes) = std::fs::read(&out.image_path) {
+            out.image_base64 = Some(B64.encode(bytes));
+        }
     }
+    Ok(Json(out))
 }
 
 async fn history(
@@ -387,6 +387,7 @@ async fn handle_socket(mut socket: WebSocket, ctx: ApiCtx) {
                     Some(Ok(Message::Ping(p))) => {
                         let _ = socket.send(Message::Pong(p)).await;
                     }
+                    Some(Err(_)) => break,
                     _ => {}
                 }
             }
@@ -394,6 +395,76 @@ async fn handle_socket(mut socket: WebSocket, ctx: ApiCtx) {
     }
     let mut data = ctx.state.inner.write().await;
     data.log("WebSocket 客户端已断开");
+}
+
+/// 默认保留输出图片数量；设置环境变量 `PLATE_STUDIO_OUTPUT_KEEP=0` 可关闭清理。
+const DEFAULT_OUTPUT_KEEP: usize = 500;
+
+pub fn output_keep_limit() -> usize {
+    std::env::var("PLATE_STUDIO_OUTPUT_KEEP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_OUTPUT_KEEP)
+}
+
+/// 只识别本程序生成的 `{车牌}_{HHMMSS}_{mmm}_{端口}.png` 文件名，避免误删用户文件。
+fn is_generated_output_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".png") else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(4, '_');
+    let (Some(port), Some(ms), Some(hms), Some(plate)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !plate.is_empty()
+        && !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && ms.len() == 3
+        && ms.bytes().all(|b| b.is_ascii_digit())
+        && hms.len() == 6
+        && hms.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 清理输出目录中超出保留数量的旧生成图，返回删除数量。
+pub fn prune_old_outputs(dir: &Path, keep: usize) -> usize {
+    if keep == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_generated_output_name(name) {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((modified, name.to_string(), path));
+    }
+    if files.len() <= keep {
+        return 0;
+    }
+    // 新的在前；mtime 相同按文件名倒序，行为确定
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed = 0;
+    for (_, _, path) in files.into_iter().skip(keep) {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 输出文件名：车牌 + 毫秒时间戳 + 端口，多开并发生成不会互相覆盖。
@@ -412,6 +483,10 @@ pub async fn do_generate(
     source: &str,
     include_image: bool,
 ) -> Result<PlateRecord, ApiError> {
+    // 随机路径不会走 validate_plate_for_color，这里先校验颜色键，非法值返回 400
+    if let Some(color) = req.color.as_deref() {
+        plate_number::validate_color(color).map_err(ApiError::bad_request)?;
+    }
     let mut rng = StdRng::from_os_rng();
     let random = req.random.unwrap_or(req.plate.is_none());
 
@@ -485,10 +560,11 @@ pub async fn generate_from_gui(
             plate,
             color,
             random: Some(random),
-            include_image: Some(true),
+            // GUI 直接读取落盘图片做预览，不需要额外编码/传输 base64
+            include_image: Some(false),
         },
         "gui",
-        true,
+        false,
     )
     .await
     .map_err(|e| anyhow::anyhow!(e.message))
@@ -544,5 +620,40 @@ mod tests {
         assert!(validate_batch(MAX_BATCH_IMAGES, true).is_ok());
         assert!(validate_batch(MAX_BATCH_IMAGES + 1, true).is_err());
         assert!(validate_batch(MAX_BATCH, true).is_err());
+    }
+
+    #[test]
+    fn output_retention_only_touches_generated_files() {
+        assert!(is_generated_output_name("粤C12345_170947_202_19876.png"));
+        assert!(is_generated_output_name(
+            "粤AD12345_000000_000_18765.png"
+        ));
+        assert!(!is_generated_output_name("custom.png"));
+        assert!(!is_generated_output_name(".gitkeep"));
+        assert!(!is_generated_output_name("粤C12345.png"));
+        assert!(!is_generated_output_name("a_b_c_d_e.png"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "plate-studio-prune-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "粤A00001_000001_001_19999.png",
+            "粤A00002_000002_002_19999.png",
+            "粤A00003_000003_003_19999.png",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        assert_eq!(prune_old_outputs(&dir, 2), 1);
+        assert_eq!(prune_old_outputs(&dir, 2), 0);
+        assert!(dir.join("keep.txt").exists());
+        assert!(!dir.join(names[0]).exists());
+        assert!(dir.join(names[1]).exists());
+        assert!(dir.join(names[2]).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -182,6 +182,13 @@ fn run() -> eframe::Result<()> {
     info!("assets: {}", assets_dir.display());
     info!("output: {}", output_dir.display());
     info!("data: {}", data_dir.display());
+    let keep = api::output_keep_limit();
+    if keep > 0 {
+        let removed = api::prune_old_outputs(&output_dir, keep);
+        if removed > 0 {
+            info!("已清理 {removed} 个旧输出图（保留最近 {keep} 张）");
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
