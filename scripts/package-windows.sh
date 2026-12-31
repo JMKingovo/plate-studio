@@ -7,6 +7,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [ "${SKIP_TESTS:-0}" != "1" ]; then
+  echo ">> cargo test"
+  cargo test
+fi
+
 echo ">> cargo build --release"
 cargo build --release
 
